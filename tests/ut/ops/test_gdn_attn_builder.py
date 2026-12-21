@@ -2245,6 +2245,36 @@ def test_builder_skips_prebuilt_meta_without_non_spec_prefill(batch_spec: BatchS
         )
 
 
+@pytest.mark.parametrize(
+    "drafts,lengths,adaptive,expect_sort",
+    [
+        ([3, 1, -1, -1], [4, 2, 5, 0], False, False),
+        ([-1, -1, 3], [2, 5, 4], False, False),
+        ([3, -1, 1], [4, 5, 2], False, True),
+        ([3, 1, -1], [4, 2, 5], True, True),
+    ],
+)
+def test_mixed_spec_token_partition(monkeypatch, drafts, lengths, adaptive, expect_sort):
+    _patch_missing_runtime_cdiv(monkeypatch)
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device, num_heads=32, num_speculative_tokens=3, enable_adaptive_verification=adaptive
+    )
+    common = create_common_attn_metadata(BatchSpec(lengths, lengths), 16, device)
+    common.block_table_tensor = torch.arange(len(lengths) * 4, dtype=torch.int32).view(-1, 4)
+    drafts = torch.tensor(drafts, dtype=torch.int32)
+    common.is_prefilling = drafts < 0
+    with patch.object(
+        ascend_gdn_attn_builder, "_stable_argsort_for_npu", wraps=ascend_gdn_attn_builder._stable_argsort_for_npu
+    ) as sort:
+        metadata = builder.build(0, common, torch.ones_like(drafts), drafts)
+
+    mask = torch.repeat_interleave(drafts >= 0, torch.tensor(lengths))
+    torch.testing.assert_close(metadata.spec_token_indx, torch.where(mask)[0], rtol=0, atol=0)
+    torch.testing.assert_close(metadata.non_spec_token_indx, torch.where(~mask)[0], rtol=0, atol=0)
+    assert sort.called == expect_sort
+
+
 def test_mixed_spec_prefill_chunk_metadata_preserves_single_token_count(
     monkeypatch: pytest.MonkeyPatch,
 ):
