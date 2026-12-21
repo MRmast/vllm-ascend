@@ -1167,15 +1167,27 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     spec_sequence_masks_cpu,
                     num_spec_decodes,
                 )
-                spec_token_masks = torch.repeat_interleave(
-                    spec_sequence_masks,
-                    query_lens,
-                    output_size=query_start_loc_cpu[-1].item(),
-                )
-                index = _stable_argsort_for_npu(spec_token_masks)
                 num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
-                non_spec_token_indx = index[:num_non_spec_tokens]
-                spec_token_indx = index[num_non_spec_tokens:]
+                num_tokens = int(query_start_loc_cpu[-1])
+                # For grouped requests, the stable partition is two ranges of
+                # token IDs. Adaptive verification can move boundaries on device.
+                flags = spec_sequence_masks_cpu.tolist() if not adaptive else []
+                if flags and (all(flags[:num_spec_decodes]) or all(flags[-num_spec_decodes:])):
+                    rows = torch.arange(num_tokens, dtype=torch.int64, device=query_start_loc.device)
+                    if flags[0]:
+                        split = num_tokens - num_non_spec_tokens
+                        spec_token_indx, non_spec_token_indx = rows[:split], rows[split:]
+                    else:
+                        non_spec_token_indx, spec_token_indx = rows[:num_non_spec_tokens], rows[num_non_spec_tokens:]
+                else:
+                    spec_token_masks = torch.repeat_interleave(
+                        spec_sequence_masks,
+                        query_lens,
+                        output_size=num_tokens,
+                    )
+                    index = _stable_argsort_for_npu(spec_token_masks)
+                    non_spec_token_indx = index[:num_non_spec_tokens]
+                    spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = torch.index_select(
                     block_table_tensor[:, : self.num_spec + 1],
