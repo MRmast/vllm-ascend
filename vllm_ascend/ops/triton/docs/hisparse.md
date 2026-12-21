@@ -131,6 +131,11 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
 ### `scatter_packed_kv_kernel`
 
+Native NoPE INT8 SFA also uses this two-component scatter. With no RoPE
+features, the second input holds the raw FP32 scale bytes. Both inputs and
+the cache use UINT8 views, preserving the packed row layout and page stride
+without materializing a concatenated tensor.
+
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `latent`, `rope` | Input | Components to concatenate into the destination row | Matching payload dtype; BF16 or UINT8 views for C8 | Dense trailing dimensions |

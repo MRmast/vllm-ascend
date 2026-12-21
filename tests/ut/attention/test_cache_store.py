@@ -206,13 +206,15 @@ def test_fp8_cache_dispatch_preserves_bytes(monkeypatch, family, dtype, layout):
 
 
 @pytest.mark.parametrize("tokens", [1, 3])
+@pytest.mark.parametrize("rope_bytes", [0, 128])
 @pytest.mark.parametrize("fast_available", [False, True])
-def test_native_main_c8_cache_packs_all_rows_and_preserves_padding(monkeypatch, tokens, fast_available):
+def test_native_main_c8_cache_packs_all_rows_and_preserves_padding(monkeypatch, tokens, rope_bytes, fast_available):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.sfa_qsfa_packed_kv_head_dim = 656
-    packed = (torch.arange(4 * 656).reshape(4, 656) % 251 - 125).to(torch.int8)
-    k_nope, k_pe, scale = packed.split([512, 128, 16], dim=-1)
-    cache = torch.full((2, 4, 1, 656), -7, dtype=torch.int8)
+    width = 512 + rope_bytes + 16
+    impl.sfa_qsfa_packed_kv_head_dim = width
+    packed = (torch.arange(4 * width).reshape(4, width) % 251 - 125).to(torch.int8)
+    k_nope, k_pe, scale = packed.split([512, rope_bytes, 16], dim=-1)
+    cache = torch.full((2, 4, 1, width), -7, dtype=torch.int8)
     slots = torch.tensor([5, 2, 6, -1], dtype=torch.int32)
     slots[tokens:] = -1
 
@@ -234,7 +236,7 @@ def test_native_main_c8_cache_packs_all_rows_and_preserves_padding(monkeypatch, 
     monkeypatch.setattr(torch_npu, "npu_scatter_nd_update_", generic, raising=False)
     impl._store_packed_kv_cache(k_pe, k_nope, scale, (cache,), slots, SimpleNamespace())
     reference = torch.full_like(cache, -7)
-    reference.view(-1, 656)[slots[:tokens].long()] = packed[:tokens]
+    reference.view(-1, width)[slots[:tokens].long()] = packed[:tokens]
     torch.testing.assert_close(cache, reference, rtol=0, atol=0)
     fast.assert_called_once()
     assert generic.call_count == int(not fast_available)

@@ -13,6 +13,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadataBuilder
 from vllm.model_executor.utils import replace_parameter
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
@@ -1885,19 +1886,47 @@ class AscendSFAImpl(MLAAttentionImpl):
                 slot_mapping_sfa = torch.cat(
                     (rank_slots[0, :replicated_tokens], rank_slots[:, replicated_tokens:].reshape(-1))
                 )
-        packed_kv = torch.cat(
-            [
-                k_nope.view(-1, k_nope.shape[-1]),
-                # Flatten leading dimensions even when the RoPE feature dimension is zero.
-                k_pe.flatten(0, -2),
-                knope_scale.view(-1, knope_scale.shape[-1]),
-            ],
-            dim=-1,
-        )
         packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
+        latent = k_nope.view(-1, k_nope.shape[-1])
+        scales = knope_scale.view(-1, knope_scale.shape[-1])
+        cache = kv_cache[0]
+        slots = slot_mapping_sfa[: latent.shape[0]]
+        # NoPE C8 rows have exactly two byte components. Keep the page
+        # stride when the allocator places other layers between blocks.
+        if (
+            HAS_TRITON
+            and cache.device.type == "npu"
+            and self.enable_sparse_sfa_c8
+            and not self.use_pcp
+            and self.qk_rope_head_dim == 0
+            and k_pe.shape[-1] == 0
+            and latent.dtype == scales.dtype == cache.dtype == torch.int8
+            and latent.device == scales.device == slots.device == cache.device
+            and latent.is_contiguous()
+            and scales.is_contiguous()
+            and latent.shape[0] == scales.shape[0] == slots.numel()
+            and slots.ndim == 1
+            and slots.is_contiguous()
+            and slots.dtype in (torch.int32, torch.int64)
+            and cache.ndim == 4
+            and cache.shape[2:] == (1, packed_head_dim)
+            and 0 < cache.shape[0] * cache.shape[1] < 2**31
+            and cache.stride(0) >= cache.shape[1] * packed_head_dim
+            and cache.stride(1) == packed_head_dim
+            and cache.stride(-1) == 1
+            and latent.shape[1] + scales.shape[1] == packed_head_dim
+        ):
+            from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
+
+            scatter_packed_kv(
+                latent.view(torch.uint8), scales.view(torch.uint8), cache.squeeze(2).view(torch.uint8), slots
+            )
+            return
+
+        packed_kv = torch.cat([latent, k_pe.flatten(0, -2), scales], dim=-1)
         assert packed_kv.shape[-1] == packed_head_dim
         packed_kv = packed_kv.view(-1, packed_head_dim)
-        _write_paged_cache(kv_cache[0], packed_kv, slot_mapping_sfa[: packed_kv.shape[0]])
+        _write_paged_cache(cache, packed_kv, slots)
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         local_slots = attn_metadata.pcp_prolog_local_slots
