@@ -75,6 +75,7 @@ from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
+from vllm_ascend.ops.triton.sfa_nope_kv_store import scatter_nope_int8_kv
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
@@ -1885,6 +1886,25 @@ class AscendSFAImpl(MLAAttentionImpl):
                 slot_mapping_sfa = torch.cat(
                     (rank_slots[0, :replicated_tokens], rank_slots[:, replicated_tokens:].reshape(-1))
                 )
+        packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
+        if (
+            not self.use_pcp
+            and self.qk_rope_head_dim == 0
+            and k_pe.numel() == 0
+            and self.c8_cache_dtype == torch.int8
+            and k_nope.device.type == "npu"
+        ):
+            key = k_nope.reshape(-1, k_nope.shape[-1])
+            scale = knope_scale.reshape(-1, knope_scale.shape[-1])
+            cache = kv_cache[0].view(-1, packed_head_dim)
+            if (
+                key.is_contiguous()
+                and scale.is_contiguous()
+                and cache.is_contiguous()
+                and key.shape[-1] + scale.shape[-1] == packed_head_dim
+            ):
+                scatter_nope_int8_kv(cache, slot_mapping_sfa[: key.shape[0]], key, scale)
+                return
         packed_kv = torch.cat(
             [
                 k_nope.view(-1, k_nope.shape[-1]),
